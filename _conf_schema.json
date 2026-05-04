@@ -1,0 +1,8 @@
+{
+  "vllm_alignment_secret": {
+    "description": "自定义vllm对齐秘钥",
+    "type": "string",
+    "hint": "当 OpenAI Embedding 提供商的 API Key 与此值一致时，插件将其视为 vLLM 兼容模式并忽略 dimensions 参数。留空时回退为 vllm。",
+    "default": "vllm"
+  }
+}

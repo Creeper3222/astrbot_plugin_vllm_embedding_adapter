@@ -1,0 +1,7 @@
+name: astrbot_plugin_vllm_embedding_adapter
+display_name: vllm作为embedding模型提供商的适配器
+desc: 为 AstrBot 的 OpenAI Embedding 提供商补齐 vLLM 兼容层，避免向 vLLM 传入 dimensions 参数。
+version: v0.1.0
+author: Creeper3222
+repo: https://github.com/Creeper3222/astrbot_plugin_vllm_embedding_adapter
+astrbot_version: ">=4.24.2"
