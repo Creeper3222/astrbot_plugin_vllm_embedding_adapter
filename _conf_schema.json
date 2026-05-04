@@ -1,0 +1,30 @@
+{
+  "api_base": {
+    "type": "string",
+    "description": "vLLM 服务地址",
+    "hint": "vLLM OpenAI 兼容接口的根地址，例如 http://localhost:8000/v1",
+    "default": "http://localhost:8000/v1"
+  },
+  "api_key": {
+    "type": "string",
+    "description": "API 密钥",
+    "hint": "vLLM 本地部署一般不需要真实密钥，可以填写任意字符串，例如 EMPTY",
+    "default": "EMPTY"
+  },
+  "embedding_model": {
+    "type": "string",
+    "description": "Embedding 模型名称",
+    "hint": "填写 vLLM 加载的模型名称，例如 BAAI/bge-large-zh-v1.5"
+  },
+  "embedding_dimensions": {
+    "type": "number",
+    "description": "向量维度",
+    "hint": "可选。填写模型输出的向量维度，不填则自动返回 0（不影响实际使用）",
+    "default": 0
+  },
+  "timeout": {
+    "type": "number",
+    "description": "请求超时时间（秒）",
+    "default": 60
+  }
+}

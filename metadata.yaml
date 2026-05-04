@@ -1,0 +1,5 @@
+name: astrbot_plugin_vllm_embedding_adapter
+desc: A plugin that fixes AstrBot's incompatibility with vLLM as the embedding model provider.
+version: v1.0.0
+author: Creeper3222
+repo: https://github.com/Creeper3222/astrbot_plugin_vllm_embedding_adapter
