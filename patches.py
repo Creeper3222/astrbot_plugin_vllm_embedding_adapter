@@ -8,6 +8,7 @@ from typing import Any
 from quart import request
 
 from astrbot.api import logger
+from astrbot.core.provider.provider import EmbeddingProvider
 from astrbot.core.provider.sources.openai_embedding_source import OpenAIEmbeddingProvider
 from astrbot.dashboard.routes.config import ConfigRoute
 from astrbot.dashboard.routes.route import Response
@@ -27,6 +28,8 @@ _COMMON_MODEL_DIMENSIONS = {
 
 _RUNTIME_PATCH_MARKER = "__vllm_embedding_adapter_runtime_patch__"
 _DASHBOARD_PATCH_MARKER = "__vllm_embedding_adapter_dashboard_patch__"
+_KB_HELPER_PATCH_MARKER = "__vllm_embedding_adapter_kb_helper_patch__"
+_KB_RETRIEVAL_PATCH_MARKER = "__vllm_embedding_adapter_kb_retrieval_patch__"
 _LIVINGMEMORY_PATCH_MARKER = "__vllm_embedding_adapter_livingmemory_patch__"
 
 _ORIGINAL_IS_VLLM_ATTR = "__vllm_embedding_adapter_original_is_vllm__"
@@ -42,6 +45,10 @@ _ORIGINAL_GET_EMBEDDINGS_ATTR = (
 _ORIGINAL_GET_EMBEDDING_DIM_ATTR = (
     "__vllm_embedding_adapter_original_get_embedding_dim__"
 )
+_ORIGINAL_KB_HELPER_ENSURE_VEC_DB_ATTR = (
+    "__vllm_embedding_adapter_original_kb_helper_ensure_vec_db__"
+)
+_ORIGINAL_KB_RETRIEVE_ATTR = "__vllm_embedding_adapter_original_kb_retrieve__"
 _ORIGINAL_LIVINGMEMORY_DIM_CHECK_ATTR = (
     "__vllm_embedding_adapter_original_livingmemory_dim_check__"
 )
@@ -115,6 +122,7 @@ def apply_patches(alignment_secret: Any) -> None:
         logger.info("[vLLM Embedding Adapter] 已记录 ConfigRoute.get_embedding_dim 原始实现。")
 
     ConfigRoute.get_embedding_dim = _patched_get_embedding_dim
+    _patch_knowledge_base_runtime()
     _patch_livingmemory_initializer()
 
     logger.info("[vLLM Embedding Adapter] 补丁已应用，后续将使用插件配置的对齐秘钥判断 vLLM 兼容模式。")
@@ -410,6 +418,241 @@ def _provider_cache_key(source: Any) -> str:
     api_key = str(provider_config.get("embedding_api_key", "") or "")
     cache_key = "|".join(part for part in (api_base, model, api_key) if part)
     return cache_key
+
+
+class _DynamicEmbeddingProviderProxy(EmbeddingProvider):
+    def __init__(
+        self,
+        kb_helper: Any,
+        provider_id: str,
+        fallback_provider: EmbeddingProvider,
+    ) -> None:
+        provider_config = dict(getattr(fallback_provider, "provider_config", {}) or {})
+        provider_settings = dict(
+            getattr(fallback_provider, "provider_settings", {}) or {}
+        )
+        super().__init__(provider_config, provider_settings)
+        self._kb_helper = kb_helper
+        self._provider_id = provider_id
+        self._fallback_provider = fallback_provider
+
+    def bind(
+        self,
+        kb_helper: Any,
+        provider_id: str,
+        fallback_provider: EmbeddingProvider,
+    ) -> None:
+        if isinstance(fallback_provider, _DynamicEmbeddingProviderProxy):
+            fallback_provider = getattr(
+                fallback_provider,
+                "_fallback_provider",
+                fallback_provider,
+            )
+        self._kb_helper = kb_helper
+        self._provider_id = provider_id
+        self._fallback_provider = fallback_provider
+        self._sync_state_from_provider(fallback_provider)
+
+    def _sync_state_from_provider(self, provider: EmbeddingProvider) -> None:
+        provider_config = getattr(provider, "provider_config", None)
+        if isinstance(provider_config, dict):
+            self.provider_config = provider_config
+        provider_settings = getattr(provider, "provider_settings", None)
+        if isinstance(provider_settings, dict):
+            self.provider_settings = provider_settings
+
+    def _resolve_provider(self) -> EmbeddingProvider:
+        provider = _resolve_current_embedding_provider(
+            getattr(self, "_kb_helper", None),
+            getattr(self, "_provider_id", ""),
+            getattr(self, "_fallback_provider", None),
+        )
+        if provider is self:
+            provider = getattr(self, "_fallback_provider", None)
+        if not isinstance(provider, EmbeddingProvider):
+            raise ValueError(
+                f"无法为知识库 provider {getattr(self, '_provider_id', 'unknown')} 获取当前可用的 Embedding Provider"
+            )
+        self._fallback_provider = provider
+        self._sync_state_from_provider(provider)
+        return provider
+
+    async def get_embedding(self, text: str) -> list[float]:
+        provider = self._resolve_provider()
+        return await provider.get_embedding(text)
+
+    async def get_embeddings(self, text: list[str]) -> list[list[float]]:
+        provider = self._resolve_provider()
+        return await provider.get_embeddings(text)
+
+    def get_dim(self) -> int:
+        provider = self._resolve_provider()
+        return provider.get_dim()
+
+    def get_model(self) -> str:
+        provider = self._resolve_provider()
+        return provider.get_model()
+
+    def set_model(self, model_name: str) -> None:
+        provider = self._resolve_provider()
+        provider.set_model(model_name)
+
+    def meta(self):
+        provider = self._resolve_provider()
+        return provider.meta()
+
+
+def _resolve_current_embedding_provider(
+    kb_helper: Any,
+    provider_id: str,
+    fallback_provider: Any,
+) -> Any:
+    if isinstance(fallback_provider, _DynamicEmbeddingProviderProxy):
+        fallback_provider = getattr(
+            fallback_provider,
+            "_fallback_provider",
+            fallback_provider,
+        )
+
+    provider = fallback_provider
+    provider_manager = getattr(kb_helper, "prov_mgr", None)
+    inst_map = getattr(provider_manager, "inst_map", None)
+    if isinstance(inst_map, dict) and provider_id:
+        current_provider = inst_map.get(provider_id)
+        if current_provider is not None and not isinstance(
+            current_provider,
+            _DynamicEmbeddingProviderProxy,
+        ):
+            provider = current_provider
+    return provider
+
+
+def _provider_uses_vllm_alignment(provider: Any) -> bool:
+    if not isinstance(provider, EmbeddingProvider):
+        return False
+
+    if _runtime_vllm_detected(provider):
+        return True
+
+    provider_config = getattr(provider, "provider_config", {}) or {}
+    api_key = str(provider_config.get("embedding_api_key", "") or "").strip()
+    alignment_secret = get_alignment_secret()
+    if alignment_secret and api_key.lower() == alignment_secret.lower():
+        return True
+
+    provider_id = str(provider_config.get("id", "") or "").strip().lower()
+    api_base = str(provider_config.get("embedding_api_base", "") or "").strip().lower()
+    return "vllm" in provider_id or "vllm" in api_base
+
+
+def _install_kb_dynamic_provider_proxy(kb_helper: Any, vec_db: Any | None = None) -> None:
+    if kb_helper is None:
+        return
+
+    kb = getattr(kb_helper, "kb", None)
+    provider_id = str(getattr(kb, "embedding_provider_id", "") or "").strip()
+    if not provider_id:
+        return
+
+    vec_db = vec_db or getattr(kb_helper, "vec_db", None)
+    if vec_db is None:
+        return
+
+    current_provider = getattr(vec_db, "embedding_provider", None)
+    fallback_provider = _resolve_current_embedding_provider(
+        kb_helper,
+        provider_id,
+        getattr(current_provider, "_fallback_provider", current_provider),
+    )
+    if not _provider_uses_vllm_alignment(fallback_provider):
+        return
+
+    if isinstance(current_provider, _DynamicEmbeddingProviderProxy):
+        current_provider.bind(kb_helper, provider_id, fallback_provider)
+        return
+
+    vec_db.embedding_provider = _DynamicEmbeddingProviderProxy(
+        kb_helper,
+        provider_id,
+        fallback_provider,
+    )
+    logger.info(
+        "[vLLM Embedding Adapter] 已为知识库 %s 安装动态 embedding provider 代理，后续将按 provider_id 刷新当前实例。",
+        getattr(kb, "kb_id", provider_id),
+    )
+
+
+def _patch_knowledge_base_runtime() -> None:
+    try:
+        from astrbot.core.knowledge_base.kb_helper import KBHelper
+        from astrbot.core.knowledge_base.retrieval.manager import RetrievalManager
+    except Exception:
+        return
+
+    if not getattr(KBHelper, _KB_HELPER_PATCH_MARKER, False):
+        setattr(
+            KBHelper,
+            _ORIGINAL_KB_HELPER_ENSURE_VEC_DB_ATTR,
+            KBHelper._ensure_vec_db,
+        )
+        setattr(KBHelper, _KB_HELPER_PATCH_MARKER, True)
+        logger.info(
+            "[vLLM Embedding Adapter] 已记录 KnowledgeBase KBHelper._ensure_vec_db 原始实现。"
+        )
+
+    KBHelper._ensure_vec_db = _patched_kb_helper_ensure_vec_db
+
+    if not getattr(RetrievalManager, _KB_RETRIEVAL_PATCH_MARKER, False):
+        setattr(
+            RetrievalManager,
+            _ORIGINAL_KB_RETRIEVE_ATTR,
+            RetrievalManager.retrieve,
+        )
+        setattr(RetrievalManager, _KB_RETRIEVAL_PATCH_MARKER, True)
+        logger.info(
+            "[vLLM Embedding Adapter] 已记录 KnowledgeBase RetrievalManager.retrieve 原始实现。"
+        )
+
+    RetrievalManager.retrieve = _patched_kb_retrieve
+
+
+async def _patched_kb_helper_ensure_vec_db(self: Any) -> Any:
+    original_method = getattr(type(self), _ORIGINAL_KB_HELPER_ENSURE_VEC_DB_ATTR, None)
+    if not callable(original_method):
+        raise RuntimeError("KBHelper._ensure_vec_db 原始实现不存在，无法应用 vLLM 适配补丁。")
+
+    vec_db = await original_method(self)
+    _install_kb_dynamic_provider_proxy(self, vec_db)
+    return vec_db
+
+
+async def _patched_kb_retrieve(
+    self: Any,
+    query: str,
+    kb_ids: list[str],
+    kb_id_helper_map: dict[str, Any],
+    top_k_fusion: int = 20,
+    top_m_final: int = 5,
+) -> Any:
+    for kb_id in kb_ids:
+        kb_helper = kb_id_helper_map.get(kb_id)
+        if kb_helper is not None:
+            _install_kb_dynamic_provider_proxy(kb_helper)
+
+    original_method = getattr(type(self), _ORIGINAL_KB_RETRIEVE_ATTR, None)
+    if not callable(original_method):
+        raise RuntimeError(
+            "RetrievalManager.retrieve 原始实现不存在，无法应用 vLLM 适配补丁。"
+        )
+
+    return await original_method(
+        self,
+        query=query,
+        kb_ids=kb_ids,
+        kb_id_helper_map=kb_id_helper_map,
+        top_k_fusion=top_k_fusion,
+        top_m_final=top_m_final,
+    )
 
 
 def _patch_livingmemory_initializer() -> None:
