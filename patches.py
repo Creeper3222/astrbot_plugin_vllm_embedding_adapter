@@ -3,8 +3,12 @@ from __future__ import annotations
 import inspect
 import os
 import traceback
+from ipaddress import ip_address
 from typing import Any
+from urllib.parse import urlparse
 
+import httpx
+from openai import AsyncOpenAI
 from quart import request
 
 from astrbot.api import logger
@@ -16,6 +20,7 @@ from astrbot.dashboard.routes.route import Response
 _DEFAULT_ALIGNMENT_SECRET = "vllm"
 _alignment_secret = _DEFAULT_ALIGNMENT_SECRET
 _dimension_cache: dict[str, int] = {}
+_served_model_cache: dict[str, str] = {}
 
 _COMMON_MODEL_DIMENSIONS = {
     "bge-m3": 1024,
@@ -224,11 +229,13 @@ def _patched_get_dim(self: OpenAIEmbeddingProvider) -> int:
 async def _patched_get_embedding(
     self: OpenAIEmbeddingProvider, text: str
 ) -> list[float]:
+    await _ensure_vllm_runtime_ready(self)
+    request_model = await _resolve_request_model(self)
     kwargs = self._embedding_kwargs()
     try:
         embedding = await self.client.embeddings.create(
             input=text,
-            model=self.model,
+            model=request_model,
             **kwargs,
         )
         vector = embedding.data[0].embedding
@@ -242,7 +249,7 @@ async def _patched_get_embedding(
             )
             embedding = await self.client.embeddings.create(
                 input=text,
-                model=self.model,
+                model=request_model,
             )
             _patched_mark_as_vllm(self)
             vector = embedding.data[0].embedding
@@ -254,11 +261,13 @@ async def _patched_get_embedding(
 async def _patched_get_embeddings(
     self: OpenAIEmbeddingProvider, text: list[str]
 ) -> list[list[float]]:
+    await _ensure_vllm_runtime_ready(self)
+    request_model = await _resolve_request_model(self)
     kwargs = self._embedding_kwargs()
     try:
         embeddings = await self.client.embeddings.create(
             input=text,
-            model=self.model,
+            model=request_model,
             **kwargs,
         )
         vectors = [item.embedding for item in embeddings.data]
@@ -273,7 +282,7 @@ async def _patched_get_embeddings(
             )
             embeddings = await self.client.embeddings.create(
                 input=text,
-                model=self.model,
+                model=request_model,
             )
             _patched_mark_as_vllm(self)
             vectors = [item.embedding for item in embeddings.data]
@@ -347,11 +356,80 @@ def _normalized_api_base(self: OpenAIEmbeddingProvider) -> str:
     return str(self.provider_config.get("embedding_api_base", "") or "").strip().lower()
 
 
+def _effective_api_base(self: OpenAIEmbeddingProvider) -> str:
+    api_base = (
+        str(self.provider_config.get("embedding_api_base", "https://api.openai.com/v1") or "https://api.openai.com/v1")
+        .strip()
+        .removesuffix("/")
+        .removesuffix("/embeddings")
+    )
+    if api_base and not api_base.endswith("/v1") and not api_base.endswith("/v4"):
+        api_base = api_base + "/v1"
+    return api_base
+
+
 def _runtime_vllm_detected(self: OpenAIEmbeddingProvider) -> bool:
     return bool(
         getattr(self, "_is_vllm_detected", False)
         or getattr(self, "_vllm_embedding_adapter_detected", False)
     )
+
+
+def _should_force_direct_transport(self: OpenAIEmbeddingProvider) -> bool:
+    explicit_proxy = str(self.provider_config.get("proxy", "") or "").strip()
+    if explicit_proxy:
+        return False
+
+    host = (urlparse(_effective_api_base(self)).hostname or "").strip().lower()
+    if not host:
+        return False
+
+    if host in {"localhost", "127.0.0.1", "::1", "host.docker.internal"}:
+        return True
+
+    try:
+        parsed_host = ip_address(host)
+    except ValueError:
+        return False
+
+    return parsed_host.is_loopback or parsed_host.is_private
+
+
+async def _ensure_vllm_runtime_ready(self: OpenAIEmbeddingProvider) -> None:
+    if not _patched_is_vllm(self):
+        return
+
+    if not _should_force_direct_transport(self):
+        return
+
+    if getattr(self, "_vllm_embedding_adapter_direct_client_ready", False):
+        return
+
+    timeout = int(self.provider_config.get("timeout", 20))
+    provider_id = self.provider_config.get("id", "unknown")
+    old_client = getattr(self, "client", None)
+    new_http_client = httpx.AsyncClient(timeout=timeout, trust_env=False)
+    self.client = AsyncOpenAI(
+        api_key=self.provider_config.get("embedding_api_key"),
+        base_url=_effective_api_base(self),
+        timeout=timeout,
+        http_client=new_http_client,
+    )
+    setattr(self, "_vllm_embedding_adapter_direct_client_ready", True)
+
+    logger.info(
+        f"[vLLM Embedding Adapter] {provider_id}: 检测到本地/内网 vLLM 端点，已切换为 trust_env=False 的直连 OpenAI client。"
+    )
+
+    if old_client is not None and old_client is not self.client:
+        close_fn = getattr(old_client, "close", None)
+        if callable(close_fn):
+            try:
+                await close_fn()
+            except Exception:
+                logger.debug(
+                    f"[vLLM Embedding Adapter] {provider_id}: 关闭旧 OpenAI client 时出现异常，已忽略。"
+                )
 
 
 def _configured_dimension(provider_config: dict[str, Any]) -> int | None:
@@ -389,6 +467,21 @@ def _get_cached_dimension(source: Any) -> int | None:
     return None
 
 
+def _get_cached_served_model(source: Any) -> str | None:
+    cached_model = getattr(source, "_vllm_embedding_adapter_request_model", None)
+    if isinstance(cached_model, str) and cached_model.strip():
+        return cached_model.strip()
+
+    cache_key = _provider_cache_key(source)
+    if not cache_key:
+        return None
+
+    cached_model = _served_model_cache.get(cache_key)
+    if isinstance(cached_model, str) and cached_model.strip():
+        return cached_model.strip()
+    return None
+
+
 def _cache_detected_dimension(source: Any, dim: int) -> None:
     if not isinstance(dim, int) or dim <= 0:
         return
@@ -399,6 +492,93 @@ def _cache_detected_dimension(source: Any, dim: int) -> None:
     cache_key = _provider_cache_key(source)
     if cache_key:
         _dimension_cache[cache_key] = dim
+
+
+def _cache_served_model(source: Any, model_name: str) -> None:
+    normalized_model = str(model_name or "").strip()
+    if not normalized_model:
+        return
+
+    setattr(source, "_vllm_embedding_adapter_request_model", normalized_model)
+
+    cache_key = _provider_cache_key(source)
+    if cache_key:
+        _served_model_cache[cache_key] = normalized_model
+
+
+async def _resolve_request_model(self: OpenAIEmbeddingProvider) -> str:
+    configured_model = str(
+        getattr(self, "model", "")
+        or self.provider_config.get("embedding_model", "")
+        or ""
+    ).strip()
+    if not configured_model or not _patched_is_vllm(self):
+        return configured_model
+
+    cached_model = _get_cached_served_model(self)
+    if cached_model:
+        return cached_model
+
+    provider_id = self.provider_config.get("id", "unknown")
+    available_models = await _list_vllm_models(self)
+    resolved_model = _match_vllm_served_model(configured_model, available_models)
+    if resolved_model:
+        _cache_served_model(self, resolved_model)
+        if resolved_model != configured_model:
+            logger.info(
+                f"[vLLM Embedding Adapter] {provider_id}: 已将配置模型名 {configured_model} 对齐到 vLLM served-model-name {resolved_model}。"
+            )
+        return resolved_model
+
+    basename_model = configured_model.rsplit("/", 1)[-1].strip()
+    if basename_model and basename_model != configured_model:
+        _cache_served_model(self, basename_model)
+        logger.warning(
+            f"[vLLM Embedding Adapter] {provider_id}: 未能从 /models 精确匹配 {configured_model}，回退为 basename 模型名 {basename_model}。"
+        )
+        return basename_model
+
+    _cache_served_model(self, configured_model)
+    return configured_model
+
+
+async def _list_vllm_models(self: OpenAIEmbeddingProvider) -> list[dict[str, str]]:
+    provider_id = self.provider_config.get("id", "unknown")
+    try:
+        models = await self.client.models.list()
+    except Exception as exc:
+        logger.warning(
+            f"[vLLM Embedding Adapter] {provider_id}: 拉取 /models 失败，暂时无法自动对齐 served-model-name: {exc!s}"
+        )
+        return []
+
+    results: list[dict[str, str]] = []
+    for item in getattr(models, "data", []) or []:
+        item_id = str(getattr(item, "id", "") or "").strip()
+        item_root = str(getattr(item, "root", "") or "").strip()
+        if not item_id:
+            continue
+        results.append({"id": item_id, "root": item_root})
+    return results
+
+
+def _match_vllm_served_model(
+    configured_model: str,
+    available_models: list[dict[str, str]],
+) -> str | None:
+    normalized_configured = configured_model.strip().lower()
+    basename_model = configured_model.rsplit("/", 1)[-1].strip().lower()
+
+    for item in available_models:
+        model_id = str(item.get("id", "") or "").strip()
+        model_root = str(item.get("root", "") or "").strip()
+        if model_id.lower() == normalized_configured:
+            return model_id
+        if model_root and model_root.lower() == normalized_configured:
+            return model_id
+        if basename_model and model_id.lower() == basename_model:
+            return model_id
+    return None
 
 
 def _provider_cache_key(source: Any) -> str:
